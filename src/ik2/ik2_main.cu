@@ -10802,7 +10802,8 @@ int main(int argc, char** argv) {
                     100.0 * agree / std::max<size_t>(1, std::min<size_t>(force.size(), out.size())));
 
     SpecCtl ctl;
-    if ((drafter || g_lookup) && spec_path()) {
+    // (IK2_BLOCK_CHECK=n: the fixed-width loop below, whose first n windows go through both the block path and forward())
+    if ((drafter || g_lookup) && spec_path() && block_check <= 0) {
         // (the resident path: the controller picks plain tokens or a window of the drafter's or the prompt lookup's
         //  drafts; greedy, as the CLI's generation is)
         ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
