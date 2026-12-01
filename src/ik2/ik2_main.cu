@@ -2550,19 +2550,19 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
-                            th[4 * nt + 3] = 0;
                     }
+                    int n_big = 0;
+                    nt += k::experts_rdna_tiles(W.cnt.data(), W.start.data(), used.data() + i0, b_end[b] - i0,
+                                                th + (size_t) 4 * nt0, &n_big);
                     if (nt == nt0) continue;
                     CU(cudaMemcpyAsync(R.tiles + (size_t) 4 * nt0, th + (size_t) 4 * nt0, (size_t) (nt - nt0) * 16,
                                        cudaMemcpyHostToDevice, g_s));
                     CU(cudaMemcpyAsync(R.eptr + e_lo, R.eptr_h[ps] + e_lo, (size_t) (e_hi - e_lo + 1) * sizeof(void*),
                                        cudaMemcpyHostToDevice, g_s));
-                    k::experts_rdna_gu(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, Ly.ty[0], Ly.eb[0], R.x16, C, F,
-                                       X.sg, X.su, c.gate_cap, c.up_cap, R.h16, g_s);
-                    k::experts_rdna_down(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, Ly.ty[2], Ly.eb[0] + Ly.eb[1],
-                                         R.h16, C, F, R.y32, g_s);
+                    k::experts_rdna_gu(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, n_big, Ly.ty[0], Ly.eb[0], R.x16,
+                                       C, F, X.sg, X.su, c.gate_cap, c.up_cap, R.h16, g_s);
+                    k::experts_rdna_down(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, n_big, Ly.ty[2],
+                                         Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
                     if (cst != g_s)
                         for (int i = i0; i < b_end[b]; ++i)
                             if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
@@ -2602,19 +2602,19 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
             if (n_miss > 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, X.miss_ev[n_batches - 1], 0));
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
-            int nt = 0;
+            std::vector<int> es;
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
-                    th[4 * nt + 3] = 0;
+                if (W.cnt[e]) es.push_back(e);
             }
+            int n_big = 0;
+            const int nt = k::experts_rdna_tiles(W.cnt.data(), W.start.data(), es.data(), (int) es.size(), th, &n_big);
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(R.eptr, R.eptr_h[ps], (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, g_s));
             gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
-            k::experts_rdna_gu(R.eptr, R.tiles, nt, Ly.ty[0], Ly.eb[0], R.x16, C, F, X.sg, X.su, c.gate_cap,
+            k::experts_rdna_gu(R.eptr, R.tiles, nt, n_big, Ly.ty[0], Ly.eb[0], R.x16, C, F, X.sg, X.su, c.gate_cap,
                                c.up_cap, R.h16, g_s);
-            k::experts_rdna_down(R.eptr, R.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
+            k::experts_rdna_down(R.eptr, R.tiles, nt, n_big, Ly.ty[2], Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
             k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
             X.pf_layers[l % Work::kPfRing] = -1;
             return;

@@ -142,7 +142,7 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 
 #ifdef MAYA_USE_HIP
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
-/// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
+/// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
 /// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0; or gate and up of one type and down of
 /// its own among those and IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M with one of the IQ types there - IK2_RDNA_IQ=0: not
@@ -150,12 +150,17 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The tiles over experts es [n_es]'s rows (cnt [e] rows from row start [e]), each expert's by 256 (*n_big = all of
+/// them; IK2_RDNA_BIG=0: by 32, *n_big = 0).  tiles: room for rows / 32 + n_es int4s.  Returns their count.  (Which
+/// tile a row falls in does not change its sums.)
+int experts_rdna_tiles(const int* cnt, const int* start, const int* es, int n_es, int* tiles, int* n_big);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
-void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+/// (tiles [0, n_big) up to 256 rows each, the rest up to 32)
+void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int n_big, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                      uint16_t* h16, cudaStream_t s);
 /// y32 [rows][C] = h16 . down^T
-void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int n_big, int ty, size_t off_down,
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s);
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.

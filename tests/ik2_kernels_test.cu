@@ -3310,6 +3310,179 @@ void test_round6() {
 #ifdef MAYA_USE_HIP
 // AMD: the grouped prompt experts on the matrix cores (ik2_rdna.inc) against double references - rows grouped by
 // expert (37 = a tile of 32 and one of 5, 1, 6), gate / up + SwiGLU (FP16 out), down, each token's picks summed
+// The tiles of up to 256 rows (experts_rdna_tiles' n_big ones): the same bits as every row in a 32-row tile (the old
+// launch, which test_experts_rdna holds to the reference) - experts of 1 .. 1000 rows, each block type.
+void test_experts_rdna_tiles() {
+    const int cnt[] = {1, 15, 32, 33, 64, 100, 128, 1000, 0, 129, 160, 161};
+    const int E = (int) (sizeof cnt / sizeof cnt[0]);
+    const float gcap = 4.0f, ucap = 25.0f;
+    struct Case {
+        int tg, td, C, F;
+        const char* nm;
+    };
+    const Case cases[] = {
+        {k::kNVFP4, k::kNVFP4, 512, 256, "NVFP4"},
+        {k::kQ8_0, k::kQ8_0, 256, 384, "Q8_0"},
+        {k::kIQ2_XXS, k::kIQ1_S, 512, 256, "IQ2_XXS / IQ1_S"},
+        {k::kIQ2_XS, k::kIQ2_XXS, 512, 256, "IQ2_XS / IQ2_XXS"},
+        {k::kIQ1_M, k::kNVFP4, 512, 256, "IQ1_M / NVFP4"},
+        {k::kIQ1_S, k::kQ8_0, 512, 256, "IQ1_S / Q8_0"},
+        {k::kIQ2_XXS, k::kIQ1_M, 512, 512, "IQ2_XXS / IQ1_M"},
+    };
+    std::vector<int> start(E), es;
+    int rows = 0;
+    for (int e = 0; e < E; ++e) {
+        start[e] = rows, rows += cnt[e];
+        if (cnt[e]) es.push_back(e);
+    }
+    for (const Case& cs : cases) {
+        const int C = cs.C, F = cs.F, tg = cs.tg, td = cs.td;
+        if (!k::experts_rdna_available(tg, tg, td, C, F)) {
+            std::printf("skip experts_rdna tiles %s: not this GPU\n", cs.nm);
+            continue;
+        }
+        auto g = rand_blocks(tg, (size_t) E * F * C), u = rand_blocks(tg, (size_t) E * F * C),
+             d = rand_blocks(td, (size_t) E * C * F);
+        const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = d.size() / E;
+        const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+        std::vector<uint8_t> pool(slot * E);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(pool.data() + e * slot, g.data() + e * eb0, eb0);
+            std::memcpy(pool.data() + e * slot + eb0, u.data() + e * eb1, eb1);
+            std::memcpy(pool.data() + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+        }
+        uint8_t* dpool = dev(pool);
+        std::vector<const uint8_t*> eptr(E);
+        for (int e = 0; e < E; ++e) eptr[e] = dpool + e * slot;
+        auto** deptr = dev(eptr);
+        std::vector<int> t32;   // (every row in a 32-row tile)
+        for (int e = 0; e < E; ++e)
+            for (int m0 = 0; m0 < cnt[e]; m0 += 32) t32.insert(t32.end(), {e, start[e] + m0, std::min(32, cnt[e] - m0), 0});
+        std::vector<int> tb((size_t) 4 * (rows / 32 + E));
+        int n_big = 0;
+        const int ntb = k::experts_rdna_tiles(cnt, start.data(), es.data(), (int) es.size(), tb.data(), &n_big);
+        int covered = 0, bad_tile = 0;   // (the tiles cover each row once, all of up to 256 rows)
+        std::vector<int> seen(rows, 0);
+        for (int t = 0; t < ntb; ++t) {
+            const int e = tb[4 * t], r0 = tb[4 * t + 1], nr = tb[4 * t + 2];
+            if (nr < 1 || nr > (t < n_big ? 256 : 32) || n_big != ntb || r0 < start[e] ||
+                r0 + nr > start[e] + cnt[e])
+                ++bad_tile;
+            for (int r = r0; r < r0 + nr && r < rows; ++r) ++seen[r], ++covered;
+        }
+        for (int r = 0; r < rows; ++r) bad_tile += seen[r] != 1;
+        char name[112];
+        std::snprintf(name, sizeof name, "experts_rdna_tiles %s: %d tiles (%d of up to 256 rows) cover %d rows once", cs.nm,
+                      ntb, n_big, rows);
+        expect_true(name, bad_tile == 0 && covered == rows && n_big > 0);
+        int* dt32 = dev(t32);
+        int* dtb = dev(std::vector<int>(tb.begin(), tb.begin() + 4 * ntb));
+        std::vector<uint16_t> x16((size_t) rows * C);
+        for (auto& v : x16) v = f2h_host(frand(2.0f));
+        auto sg = fvec(rows, 1.5f), su = fvec(rows, 1.5f);
+        uint16_t *dx = dev(x16), *dh1 = dev_n<uint16_t>((size_t) rows * F), *dh2 = dev_n<uint16_t>((size_t) rows * F);
+        float *dsg = dev(sg), *dsu = dev(su), *dy1 = dev_n<float>((size_t) rows * C), *dy2 = dev_n<float>((size_t) rows * C);
+        const int n32 = (int) t32.size() / 4;
+        k::experts_rdna_gu(deptr, dt32, n32, 0, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh1, 0);
+        k::experts_rdna_gu(deptr, dtb, ntb, n_big, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
+        k::experts_rdna_down(deptr, dt32, n32, 0, td, eb0 + eb1, dh1, C, F, dy1, 0);
+        k::experts_rdna_down(deptr, dtb, ntb, n_big, td, eb0 + eb1, dh1, C, F, dy2, 0);
+        CU(cudaDeviceSynchronize());
+        const auto h1 = host(dh1, (size_t) rows * F), h2 = host(dh2, (size_t) rows * F);
+        const auto y1 = host(dy1, (size_t) rows * C), y2 = host(dy2, (size_t) rows * C);
+        size_t hd = 0, yd = 0;
+        for (size_t i = 0; i < h1.size(); ++i) hd += h1[i] != h2[i];
+        for (size_t i = 0; i < y1.size(); ++i) yd += std::memcmp(&y1[i], &y2[i], 4) != 0;
+        std::snprintf(name, sizeof name, "experts_rdna_gu %s, 256-row tiles = 32-row tiles bit for bit (%zu differ)",
+                      cs.nm, hd);
+        expect_true(name, hd == 0);
+        std::snprintf(name, sizeof name, "experts_rdna_down %s, 256-row tiles = 32-row tiles bit for bit (%zu differ)",
+                      cs.nm, yd);
+        expect_true(name, yd == 0);
+        for (void* p : {(void*) dpool, (void*) deptr, (void*) dt32, (void*) dtb, (void*) dx, (void*) dh1, (void*) dh2,
+                        (void*) dsg, (void*) dsu, (void*) dy1, (void*) dy2})
+            cudaFree(p);
+    }
+}
+
+// The model's shapes (Inkling 2 Mini: C 2304, F 1152, 128 experts, 8 picks of an 8192-token chunk), one layer's gate /
+// up and down: 32-row tiles against experts_rdna_tiles' (IK2_TEST_RDNA_BENCH=1)
+void bench_experts_rdna() {
+    constexpr int C = 2304, F = 1152, E = 128, T = 8192, KP = 8, ND = 8;   // (ND distinct experts' bytes, copied to all)
+    if (!k::experts_rdna_available(k::kNVFP4, k::kNVFP4, k::kNVFP4, C, F)) {
+        std::printf("skip bench experts_rdna: not this GPU\n");
+        return;
+    }
+    // the rows an expert: a skewed draw (a few busy experts, a long tail), T * KP in all
+    std::vector<int> cnt(E), start(E), es;
+    {
+        std::vector<double> wt(E);
+        double sw = 0;
+        for (int e = 0; e < E; ++e) sw += wt[e] = 1.0 / (1.0 + 0.04 * ((e * 37) % E));
+        int rows = 0;
+        for (int e = 0; e < E; ++e) rows += cnt[e] = (int) (T * KP * wt[e] / sw);
+        cnt[0] += T * KP - rows;
+    }
+    int rows = 0;
+    for (int e = 0; e < E; ++e) start[e] = rows, rows += cnt[e], es.push_back(e);
+    std::printf("bench experts_rdna: %d rows, experts of %d .. %d rows\n", rows, *std::min_element(cnt.begin(), cnt.end()),
+                *std::max_element(cnt.begin(), cnt.end()));
+    std::vector<int> t32;
+    for (int e = 0; e < E; ++e)
+        for (int m0 = 0; m0 < cnt[e]; m0 += 32) t32.insert(t32.end(), {e, start[e] + m0, std::min(32, cnt[e] - m0), 0});
+    std::vector<int> tb((size_t) 4 * (rows / 32 + E));
+    int n_big = 0;
+    const int ntb = k::experts_rdna_tiles(cnt.data(), start.data(), es.data(), E, tb.data(), &n_big);
+    int* dt32 = dev(t32);
+    int* dtb = dev(std::vector<int>(tb.begin(), tb.begin() + 4 * ntb));
+    std::vector<uint16_t> x16((size_t) rows * C);
+    for (auto& v : x16) v = f2h_host(frand(1.0f));
+    uint16_t *dx = dev(x16), *dh = dev_n<uint16_t>((size_t) rows * F);
+    float *dsg = dev(fvec(rows, 1.0f)), *dsu = dev(fvec(rows, 1.0f)), *dy = dev_n<float>((size_t) rows * C);
+    cudaEvent_t e0, e1;
+    CU(cudaEventCreate(&e0));
+    CU(cudaEventCreate(&e1));
+    auto time = [&](auto&& f) {
+        f();
+        CU(cudaEventRecord(e0));
+        for (int i = 0; i < 5; ++i) f();
+        CU(cudaEventRecord(e1));
+        CU(cudaEventSynchronize(e1));
+        float ms = 0;
+        CU(cudaEventElapsedTime(&ms, e0, e1));
+        return ms / 5;
+    };
+    for (int ty : {k::kNVFP4, k::kQ8_0}) {
+        auto g = rand_blocks(ty, (size_t) ND * F * C), u = rand_blocks(ty, (size_t) ND * F * C),
+             d = rand_blocks(ty, (size_t) ND * C * F);
+        const size_t eb0 = g.size() / ND, eb1 = u.size() / ND, eb2 = d.size() / ND;
+        const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+        std::vector<uint8_t> one(slot * ND);
+        for (int e = 0; e < ND; ++e) {
+            std::memcpy(one.data() + e * slot, g.data() + e * eb0, eb0);
+            std::memcpy(one.data() + e * slot + eb0, u.data() + e * eb1, eb1);
+            std::memcpy(one.data() + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+        }
+        uint8_t* dpool = dev_n<uint8_t>(slot * E);
+        for (int e = 0; e < E; e += ND)
+            CU(cudaMemcpy(dpool + e * slot, one.data(), slot * ND, cudaMemcpyHostToDevice));
+        std::vector<const uint8_t*> eptr(E);
+        for (int e = 0; e < E; ++e) eptr[e] = dpool + e * slot;
+        auto** deptr = dev(eptr);
+        const double fl = 2.0 * rows * (2.0 * F * C + (double) C * F);
+        const float gu0 = time([&] { k::experts_rdna_gu(deptr, dt32, (int) t32.size() / 4, 0, ty, eb0, dx, C, F, dsg, dsu, 4, 25, dh, 0); });
+        const float dn0 = time([&] { k::experts_rdna_down(deptr, dt32, (int) t32.size() / 4, 0, ty, eb0 + eb1, dh, C, F, dy, 0); });
+        const float gu1 = time([&] { k::experts_rdna_gu(deptr, dtb, ntb, n_big, ty, eb0, dx, C, F, dsg, dsu, 4, 25, dh, 0); });
+        const float dn1 = time([&] { k::experts_rdna_down(deptr, dtb, ntb, n_big, ty, eb0 + eb1, dh, C, F, dy, 0); });
+        std::printf("bench experts_rdna %-6s 32-row: gu %7.2f ms down %7.2f ms (%5.1f TFLOPS)   tiles (%d of %d big): gu %7.2f ms "
+                    "down %7.2f ms (%5.1f TFLOPS)\n",
+                    ty == k::kNVFP4 ? "NVFP4" : "Q8_0", gu0, dn0, fl / (gu0 + dn0) * 1e-9, n_big, ntb, gu1, dn1,
+                    fl / (gu1 + dn1) * 1e-9);
+        cudaFree(dpool), cudaFree(deptr);
+    }
+    for (void* p : {(void*) dt32, (void*) dtb, (void*) dx, (void*) dh, (void*) dsg, (void*) dsu, (void*) dy}) cudaFree(p);
+}
+
 void test_experts_rdna() {
     const int E = 3, cnt[E] = {37, 1, 6};
     const float gcap = 4.0f, ucap = 25.0f;
@@ -3366,8 +3539,8 @@ void test_experts_rdna() {
         uint16_t *dx = dev(x16), *dh = dev_n<uint16_t>((size_t) rows * F);
         float *dsg = dev(sg), *dsu = dev(su), *dy = dev_n<float>((size_t) rows * C);
         const int nt = (int) tiles.size() / 4;
-        k::experts_rdna_gu(deptr, dtiles, nt, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
-        k::experts_rdna_down(deptr, dtiles, nt, td, eb0 + eb1, dh, C, F, dy, 0);
+        k::experts_rdna_gu(deptr, dtiles, nt, 0, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
+        k::experts_rdna_down(deptr, dtiles, nt, 0, td, eb0 + eb1, dh, C, F, dy, 0);
         const auto h16 = host(dh, (size_t) rows * F);
         std::vector<float> hgot(h16.size());
         for (size_t i = 0; i < h16.size(); ++i) hgot[i] = h2f_host(h16[i]);
@@ -3433,8 +3606,8 @@ void test_experts_rdna() {
             CU(cudaMemcpy(deptr16, eptr16.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
             uint16_t* dh2 = dev_n<uint16_t>((size_t) rows * F);
             float* dy2 = dev_n<float>((size_t) rows * C);
-            k::experts_rdna_gu(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 2, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
-            k::experts_rdna_down(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 4, dh, C, F, dy2, 0);
+            k::experts_rdna_gu(deptr16, dtiles, nt, 0, k::kRdnaF16Rows, n0 * 2, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
+            k::experts_rdna_down(deptr16, dtiles, nt, 0, k::kRdnaF16Rows, n0 * 4, dh, C, F, dy2, 0);
             const auto h2 = host(dh2, (size_t) rows * F);
             const auto y1 = host(dy, (size_t) rows * C), y2 = host(dy2, (size_t) rows * C);
             std::snprintf(name, sizeof name, "experts_rdna_gu %s = over decode_f16's rows, bit for bit", nm);
@@ -4408,6 +4581,18 @@ int main() {
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
+#ifdef MAYA_USE_HIP
+    if (getenv("IK2_TEST_RDNA_BENCH")) {   // (the prompt experts' speed at the model's shapes)
+        bench_experts_rdna();
+        return 0;
+    }
+    if (getenv("IK2_TEST_RDNA_ONLY")) {   // (the prompt experts' checks alone)
+        test_experts_rdna();
+        test_experts_rdna_tiles();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (getenv("IK2_TEST_IQ_ONLY")) {
         test_experts_iq_mma();
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
@@ -4442,6 +4627,7 @@ int main() {
     test_experts_mma();
 #ifdef MAYA_USE_HIP
     test_experts_rdna();
+    test_experts_rdna_tiles();
 #endif
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
